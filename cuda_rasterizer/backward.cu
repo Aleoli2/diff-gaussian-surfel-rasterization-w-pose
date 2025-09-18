@@ -581,6 +581,269 @@ __global__ void preprocessCUDA(
 		computeCov3D(idx, scales[idx], scale_modifier, rotations[idx], dL_dcov3D, dL_dscale, dL_drot, (glm::vec3*)dL_dnormal, view_matrix, surface);
 }
 
+template<uint32_t C>
+__global__ void
+PerGaussianRenderCUDA(
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	int W, int H, int B,
+	const uint32_t* __restrict__ per_tile_bucket_offset,
+	const uint32_t* __restrict__ bucket_to_tile,
+	const float* __restrict__ sampled_T, const float* __restrict__ sampled_ar,
+	const float* __restrict__ bg_color,
+	const float2* __restrict__ points_xy_image,
+	const float4* __restrict__ conic_opacity,
+	const float* __restrict__ colors,
+	const float* __restrict__ final_Ts,
+	const uint32_t* __restrict__ n_contrib,
+	const uint32_t* __restrict__ max_contrib,
+	const float* __restrict__ pixel_colors,
+	const float* __restrict__ dL_dpixels,
+	float3* __restrict__ dL_dmean2D,
+	float4* __restrict__ dL_dconic2D,
+	float* __restrict__ dL_dopacity,
+	float* __restrict__ dL_dcolors
+) {
+	// global_bucket_idx = warp_idx
+	auto block = cg::this_thread_block();
+	auto my_warp = cg::tiled_partition<32>(block);
+	uint32_t global_bucket_idx = block.group_index().x * my_warp.meta_group_size() + my_warp.meta_group_rank();
+	bool valid_bucket = global_bucket_idx < (uint32_t) B;
+	if (!valid_bucket) return;
+
+	bool valid_splat = false;
+
+	uint32_t tile_id, bbm;
+	uint2 range;
+	int num_splats_in_tile, bucket_idx_in_tile;
+	int splat_idx_in_tile, splat_idx_global;
+
+	tile_id = bucket_to_tile[global_bucket_idx];
+	range = ranges[tile_id];
+	num_splats_in_tile = range.y - range.x;
+	// What is the number of buckets before me? what is my offset?
+	bbm = tile_id == 0 ? 0 : per_tile_bucket_offset[tile_id - 1];
+	bucket_idx_in_tile = global_bucket_idx - bbm;
+	splat_idx_in_tile = bucket_idx_in_tile * 32 + my_warp.thread_rank();
+	splat_idx_global = range.x + splat_idx_in_tile;
+	valid_splat = (splat_idx_in_tile < num_splats_in_tile);
+
+	// if first gaussian in bucket is useless, then others are also useless
+	if (bucket_idx_in_tile * 32 >= max_contrib[tile_id]) {
+		return;
+	}
+
+	// Load Gaussian properties into registers
+	int gaussian_idx = 0;
+	float2 xy = {0.0f, 0.0f};
+	float4 con_o = {0.0f, 0.0f, 0.0f, 0.0f};
+	float c[C] = {0.0f};
+	if (valid_splat) {
+		gaussian_idx = point_list[splat_idx_global];
+		xy = points_xy_image[gaussian_idx];
+		con_o = conic_opacity[gaussian_idx];
+		for (int ch = 0; ch < C; ++ch)
+			c[ch] = colors[gaussian_idx * C + ch];
+	}
+
+	// Gradient accumulation variables
+	float Register_dL_dmean2D_x = 0.0f;
+	float Register_dL_dmean2D_y = 0.0f;
+	float Register_dL_dconic2D_x = 0.0f;
+	float Register_dL_dconic2D_y = 0.0f;
+	float Register_dL_dconic2D_w = 0.0f;
+	float Register_dL_dopacity = 0.0f;
+	float Register_dL_dcolors[C] = {0.0f};
+	
+	// tile metadata
+	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+	const uint2 tile = {tile_id % horizontal_blocks, tile_id / horizontal_blocks};
+	const uint2 pix_min = {tile.x * BLOCK_X, tile.y * BLOCK_Y};
+
+	// values useful for gradient calculation
+	float T;
+	float T_final;
+	float last_contributor;
+	float ar[C];
+	float dL_dpixel[C];
+	const float ddelx_dx = 0.5 * W;
+	const float ddely_dy = 0.5 * H;
+
+  // shared memory
+  __shared__ float Shared_sampled_ar[32 * C + 1];
+  sampled_ar += global_bucket_idx * BLOCK_SIZE * C;
+  __shared__ float Shared_pixels[32 * C];
+
+	// iterate over all pixels in the tile
+  	#pragma unroll
+	for (int i = 0; i < BLOCK_SIZE + 31; ++i) {
+    if (i % 32 == 0) {
+      for (int ch = 0; ch < C; ++ch) {
+        int shift = BLOCK_SIZE * ch + i + block.thread_rank();
+        Shared_sampled_ar[ch * 32 + block.thread_rank()] = sampled_ar[shift];
+      }
+      const uint32_t local_id = i + block.thread_rank();
+      const uint2 pix = {pix_min.x + local_id % BLOCK_X, pix_min.y + local_id / BLOCK_X};
+      const uint32_t id = W * pix.y + pix.x;
+      for (int ch = 0; ch < C; ++ch) {
+        Shared_pixels[ch * 32 + block.thread_rank()] = pixel_colors[ch * H * W + id];
+      }
+      block.sync();
+    }
+
+		// SHUFFLING
+
+		// At this point, T already has my (1 - alpha) multiplied.
+		// So pass this ready-made T value to next thread.
+		T = my_warp.shfl_up(T, 1);
+		last_contributor = my_warp.shfl_up(last_contributor, 1);
+		T_final = my_warp.shfl_up(T_final, 1);
+		for (int ch = 0; ch < C; ++ch) {
+			ar[ch] = my_warp.shfl_up(ar[ch], 1);
+			dL_dpixel[ch] = my_warp.shfl_up(dL_dpixel[ch], 1);
+		}
+
+		// which pixel index should this thread deal with?
+		int idx = i - my_warp.thread_rank();
+		const uint2 pix = {pix_min.x + idx % BLOCK_X, pix_min.y + idx / BLOCK_X};
+		const uint32_t pix_id = W * pix.y + pix.x;
+		const float2 pixf = {(float) pix.x, (float) pix.y};
+		bool valid_pixel = pix.x < W && pix.y < H;
+		
+		// every 32nd thread should read the stored state from memory
+		// TODO: perhaps store these things in shared memory?
+		if (valid_splat && valid_pixel && my_warp.thread_rank() == 0 && idx < BLOCK_SIZE) {
+			T = sampled_T[global_bucket_idx * BLOCK_SIZE + idx];
+      		int ii = i % 32;
+			for (int ch = 0; ch < C; ++ch) {
+				ar[ch] = -Shared_pixels[ch * 32 + ii] + Shared_sampled_ar[ch * 32 + ii];
+				accum_rec_n[ch] = -Shared_pixels[ch * 32 + ii] + Shared_sampled_ar[ch * 32 + ii];
+			}
+			T_final = final_Ts[pix_id];
+			last_contributor = n_contrib[pix_id];
+			for (int ch = 0; ch < C; ++ch) {
+				dL_dpixel[ch] = dL_dpixels[ch * H * W + pix_id];
+			}
+		}
+
+		// do work
+		if (valid_splat && valid_pixel && 0 <= idx && idx < BLOCK_SIZE) {
+			if (W <= pix.x || H <= pix.y) continue;
+
+			if (splat_idx_in_tile >= last_contributor) continue;
+
+			// compute blending values
+			const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+			const float dist = (con_o.x * d.x * d.x + con_o.z * d.y * d.y) + 2 * con_o.y * d.x * d.y;
+			const float power = -0.5f * dist;
+			if (power > 0.0f) continue;
+			const float G = exp(power);
+			const float alpha = min(0.99f, con_o.w * G);
+			if (alpha < 1.0f / 255.0f) continue;
+			const float dchannel_dcolor = alpha * T;
+	        const float one_minus_alpha_reci = 1.0f / (1.0f - alpha);
+
+			// preparation if depth differencing is required
+			float Jinv_u0_u1[10] = {0};
+			if (surface && per_pixel_depth) {
+				for (int ch = 0; ch < 10; ch++) Jinv_u0_u1[ch] = collected_Jinv[ch * BLOCK_SIZE + j];
+			}
+
+			// add the gradient contribution of this pixel to the gaussian
+			float dL_dalpha = 0.0f; dL_dalpha_var = 0;
+			for (int ch = 0; ch < C; ++ch) {
+				ar[ch] += dchannel_dcolor * c[ch];
+				float &dL_dchannel = dL_dpixel[ch];
+				Register_dL_dcolors[ch] += dchannel_dcolor * dL_dchannel;
+				dL_dalpha += (c[ch] * T + one_minus_alpha_reci * ar[ch]) * dL_dchannel;
+			}
+
+			if (surface) {
+				for (int ch = 0; ch < 3; ch++) { // grads w.r.t. tangent normal	
+					const float n_cur = collected_normal[ch * BLOCK_SIZE + j]; //TODO Collect previosly
+					// Update last normal (to be used in the next iteration)
+					accum_rec_n[ch] += dchannel_dcolor * n_cur[ch];
+
+					float &dL_dchannel = dL_dpixel[ch];
+					// Update the gradients w.r.t. normal of the Gaussian. 
+					// Atomic, since this pixel is just one of potentially
+					// many that were affected by this Gaussian.
+					Register_dL_dnormal[ch] += dchannel_dcolor * dL_dchannel * 10;
+					dL_dalpha += (n_cur * T + one_minus_alpha_reci * accum_rec_n[ch]) * dL_dchannel;
+				}
+
+			}
+			// Depth gradients
+			float d_cur = collected_depth[j]; //TODO get depth
+			accum_rec_d += dchannel_dcolor * dcur;
+
+			float &dL_dchannel = dL_dpixD;
+			float dL_dalpha_depth = 0;
+
+			if (normalize_depth) { // Additional gradients w.r.t. alpha from depth normalization
+				dL_dchannel /= one_minus_alpha_reci;
+				dL_dalpha_depth += dL_dpixD * D_final / one_minus_alpha_reci / one_minus_alpha_reci * -T_final / (1 - alpha) / T;
+			}
+			
+			dL_dalpha_depth += (d_cur - accum_rec_d) * dL_dchannel;
+
+			// Update the gradients w.r.t. normal of the Gaussian. 
+			// Atomic, since this pixel is just one of potentially
+			// many that were affected by this Gaussian.
+			// if (dL_dchannel != 0) printf("%.5f\n", dL_dchannel);
+			Register_dL_ddepth = dchannel_dcolor * dL_dchannel;
+			dL_dalpha += dL_dalpha_depth;
+
+			float bg_dot_dpixel = 0.0f;
+			for (int ch = 0; ch < C; ++ch) {
+				bg_dot_dpixel += bg_color[ch] * dL_dpixel[ch];
+			}
+			dL_dalpha += (-T_final * one_minus_alpha_reci) * bg_dot_dpixel;
+			T *= (1.0f - alpha);
+
+
+			// Helpful reusable temporary variables
+			const float dL_dG = con_o.w * dL_dalpha;
+			const float gdx = G * d.x;
+			const float gdy = G * d.y;
+			const float dG_ddelx = -gdx * con_o.x - gdy * con_o.y;
+			const float dG_ddely = -gdy * con_o.z - gdx * con_o.y;
+
+			// accumulate the gradients
+			const float tmp_x = dL_dG * dG_ddelx * ddelx_dx;
+			Register_dL_dmean2D_x += tmp_x;
+			const float tmp_y = dL_dG * dG_ddely * ddely_dy;
+			Register_dL_dmean2D_y += tmp_y;
+
+			Register_dL_dconic2D_x += -0.5f * gdx * d.x * dL_dG;
+			Register_dL_dconic2D_y += -0.5f * gdx * d.y * dL_dG;
+			Register_dL_dconic2D_w += -0.5f * gdy * d.y * dL_dG;
+			Register_dL_dopacity += G * dL_dalpha;
+
+			// Add grads w.r.t. mean2D from differencing depth
+			if (surface && per_pixel_depth) {
+				Register_dL_dmean2D_x += 1 * -dL_dpixD * (Jinv_u0_u1[6] * Jinv_u0_u1[0] + Jinv_u0_u1[9] * Jinv_u0_u1[2]);
+				Register_dL_dmean2D_y += 1 * -dL_dpixD * (Jinv_u0_u1[6] * Jinv_u0_u1[1] + Jinv_u0_u1[9] * Jinv_u0_u1[3]);
+			}
+		}
+	}
+
+	// finally add the gradients using atomics
+	if (valid_splat) {
+		atomicAdd(&dL_dmean2D[gaussian_idx].x, Register_dL_dmean2D_x);
+		atomicAdd(&dL_dmean2D[gaussian_idx].y, Register_dL_dmean2D_y);
+		atomicAdd(&dL_dconic2D[gaussian_idx].x, Register_dL_dconic2D_x);
+		atomicAdd(&dL_dconic2D[gaussian_idx].y, Register_dL_dconic2D_y);
+		atomicAdd(&dL_dconic2D[gaussian_idx].w, Register_dL_dconic2D_w);
+		atomicAdd(&dL_dopacity[gaussian_idx], Register_dL_dopacity);
+		for (int ch = 0; ch < C; ++ch) {
+			atomicAdd(&dL_dcolors[gaussian_idx * C + ch], Register_dL_dcolors[ch]);
+			atomicAdd(&dL_dnormal[gaussian_idx * C + ch], Register_dL_dnormal[ch]);
+		}
+		atomicAdd(&dL_ddepth[gaussian_idx * C + ch], Register_dL_ddepth);
+	}
+}
+
 // Backward version of the rendering procedure.
 template <uint32_t C>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
